@@ -1,0 +1,63 @@
+import pandas as pd
+from Res_GUROBI_extended import solve_extended
+from multihazard import InstanceLoader, default_weights
+
+# 1. Définir la liste de toutes les instances que vous souhaitez tester
+instances_to_solve = [
+    # Instances de validation
+    "V8", "V10", "V12", "V15", "V20", "V25", "V30",
+    # Scénarios climatiques et hydriques
+    "H1", "H2", "H3", "H4", "H5",
+    "F0", "F1", "F2", "F3",
+    # Grandes instances
+    "L1", "L2", "L3", "L4", "L5"
+]
+
+results = []
+weights = default_weights()
+base_path = "/content/instances_ext"
+
+print("=========================================================================")
+print("🚀 LANCEMENT DE LA RÉSOLUTION GLOBALE AVEC GUROBI")
+print("=========================================================================")
+
+for inst_name in instances_to_solve:
+    print(f"\n🔍 Résolution de l'instance : {inst_name} ...")
+    try:
+        # Chargement de l'instance
+        inst = InstanceLoader(inst_name, base_path=base_path)
+
+        # Résolution (temps limite de 180s par instance pour ne pas bloquer le notebook)
+        res = solve_extended(
+            inst,
+            weights=weights,
+            time_limit=180,
+            threads=8,
+            verbose=False
+        )
+
+        if res['solution'] is not None:
+            print(f"  ✅ Optimal: {res['optimal']} | Coût: {res['cost']:.4f} | Temps: {res['time']:.2f}s")
+            results.append({
+                "Instance": inst_name,
+                "Dépôts": inst.num_depots,
+                "Drones": inst.num_drones,
+                "Cibles": inst.num_targets,
+                "Coût": res['cost'],
+                "Optimal": res['optimal'],
+                "Gap (%)": res['gap'] * 100 if res['gap'] is not None else 0.0,
+                "Temps (s)": res['time']
+            })
+        else:
+            print(f"  ❌ Aucune solution trouvée (Statut: {res['status']})")
+
+    except Exception as e:
+        print(f"  💥 Erreur lors du traitement de l'instance {inst_name} : {e}")
+
+# 2. Conversion et affichage des résultats sous forme de tableau
+df_gurobi_results = pd.DataFrame(results)
+display(df_gurobi_results)
+
+# Optionnel : sauvegarde dans un fichier CSV
+df_gurobi_results.to_csv("gurobi_global_results.csv", index=False)
+print("\n💾 Résultats globaux sauvegardés dans 'gurobi_global_results.csv'")
