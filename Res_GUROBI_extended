@@ -1,0 +1,301 @@
+"""
+Res_GUROBI_extended.py : MILP exact du MDVRP-UAV multi-aléas, ÉQUIVALENT au simulateur des
+métaheuristiques (mêmes énergies, mêmes marges, même fonction de coût).
+
+Objectif (à une constante près, identique à multihazard.extended_metrics) :
+    min  wD*D + wU*U + wB*B + wL*L + wR*(1-R) + wH*(1-H) + wC*(1-C) + wS*S
+    objectif de l'article = cost - (wR + wH + wC)
+
+Choix de modélisation (reprennent le simulateur Drone) :
+  * une sortie par drone (pas de multi-trip), retour à n'importe quel dépôt ;
+  * énergie d'une arrivée sur une cible j : croisière + 1 min de vol stationnaire + temps de traitement ;
+  * marge de sécurité 15 % : E_restante >= 1.15 * (énergie vers j + énergie retour au dépôt le + proche) ;
+  * un drone ne continue que s'il lui reste > 10 % de batterie ;
+  * batterie faible : il reste < 10 % en fin de mission ;
+  * dépôt de départ du drone k = k mod |D| (fixed_start_depot=True, comme les métaheuristiques) ;
+  * sous-tours : éliminés par la propagation d'énergie (chaque arrivée sur une cible consomme > 0), donc pas de MTZ ;
+  * la durée max de vol n'est pas contrainte par le simulateur -> option enforce_time=False par défaut.
+
+Licence académique : sans limite de taille. Sur Colab, utiliser la licence WLS (voir make_env).
+Usage :
+    python Res_GUROBI_extended.py --instance smoke --time 120
+    python Res_GUROBI_extended.py --instance 1 --time 600 --compare --budget 50000
+"""
+import argparse
+import time
+import numpy as np
+import gurobipy as gp
+from gurobipy import GRB
+
+from multihazard import InstanceLoader, default_weights, load_indicators
+
+
+def make_env(verbose=True):
+    """Licence académique WLS (cloud/Colab) : définir avant l'appel, par exemple
+         os.environ['WLSACCESSID'] = '...'; os.environ['WLSSECRET'] = '...'; os.environ['LICENSEID'] = '123456'
+       (valeurs fournies par le portail Gurobi, 'Web License Service'). Sans ces variables,
+       Gurobi cherche sa licence normale (gurobi.lic / GRB_LICENSE_FILE)."""
+    import os
+    keys = ("WLSACCESSID", "WLSSECRET", "LICENSEID")
+    if all(k in os.environ for k in keys):
+        params = {"WLSACCESSID": os.environ["WLSACCESSID"], "WLSSECRET": os.environ["WLSSECRET"],
+                  "LICENSEID": int(os.environ["LICENSEID"]), "OutputFlag": 1 if verbose else 0}
+        return gp.Env(params=params)
+    return None
+
+
+def energy_params(inst):
+    cap = inst.battery_capacity * inst.voltage / 1000.0                 # Wh
+    pc = inst.energy_consumption["cruising"]
+    ph = inst.energy_consumption["hovering"]
+    pp = inst.energy_consumption["processing"]
+    v = inst.cruise_speed
+    cruise = lambda dkm: dkm / v * pc
+    arrive = lambda dkm: cruise(dkm) + (1.0 / 60.0) * ph + (inst.processing_time / 60.0) * pp
+    return cap, cruise, arrive
+
+
+def solve_extended(inst, weights=None, time_limit=300, mip_gap=0.0, threads=0,
+                   fixed_start_depot=True, enforce_time=False, verbose=True,
+                   margin=1.15, min_battery_frac=0.10, build_only=False):
+    w = default_weights() if weights is None else dict(weights)
+    nd, nt, nk = inst.num_depots, inst.num_targets, inst.num_drones
+    DEP = list(range(nd))
+    TAR = list(range(nd, nd + nt))
+    K = list(range(nk))
+    dist = np.asarray(inst.distance_matrix)
+    cap, cruise, arrive = energy_params(inst)
+    ind = load_indicators(inst)
+    risks = np.asarray(inst.risks, float)
+    burned = ind['post_fire'] > 0.5
+
+    # énergies
+    e_arr = {(i, j): arrive(dist[i][j]) for i in DEP + TAR for j in TAR if i != j}
+    r_ret = {j: min(cruise(dist[j][d]) for d in DEP) for j in TAR}           # retour minimal
+    e_end = {(i, d): cruise(dist[i][d]) for i in TAR for d in DEP}
+
+    def start_depots(k):
+        return [k % nd] if fixed_start_depot else DEP
+
+    env = make_env(verbose)
+    m = gp.Model("MDVRP_UAV_multihazard", env=env) if env is not None else gp.Model("MDVRP_UAV_multihazard")
+    m.Params.OutputFlag = 1 if verbose else 0
+    m.Params.TimeLimit = time_limit
+    m.Params.MIPGap = mip_gap
+    if threads:
+        m.Params.Threads = threads
+
+    # ---- arcs réalisables (marge de sécurité incluse) ----
+    def ok_arc(e_from_start, i, j):     # arc i->j avec batterie pleine si depuis le dépôt
+        return margin * (e_arr[(i, j)] + r_ret[j]) <= cap + 1e-9
+
+    xs, x, xe = {}, {}, {}
+    y, used, E, Eend, b = {}, {}, {}, {}, {}
+    for k in K:
+        used[k] = m.addVar(vtype=GRB.BINARY, name=f"used_{k}")
+        Eend[k] = m.addVar(lb=0, ub=cap, name=f"Eend_{k}")
+        b[k] = m.addVar(vtype=GRB.BINARY, name=f"lowbat_{k}")
+        for i in TAR:
+            y[k, i] = m.addVar(vtype=GRB.BINARY, name=f"y_{k}_{i}")
+            E[k, i] = m.addVar(lb=0, ub=cap, name=f"E_{k}_{i}")
+            for d in start_depots(k):
+                if ok_arc(True, d, i):
+                    xs[k, d, i] = m.addVar(vtype=GRB.BINARY, name=f"xs_{k}_{d}_{i}")
+            for d in DEP:
+                xe[k, i, d] = m.addVar(vtype=GRB.BINARY, name=f"xe_{k}_{i}_{d}")
+            for j in TAR:
+                if i != j and margin * (e_arr[(i, j)] + r_ret[j]) + 0 <= cap:
+                    x[k, i, j] = m.addVar(vtype=GRB.BINARY, name=f"x_{k}_{i}_{j}")
+    m.update()
+
+    big = 2 * cap
+    # ---- cibles brûlées exclues (burned_exempt) ----
+    if bool(w.get('burned_exempt', True)):
+        for k in K:
+            for i in TAR:
+                if burned[i - nd]:
+                    m.addConstr(y[k, i] == 0, name=f"burned_{k}_{i}")
+
+    # ---- visite et flot ----
+    for i in TAR:
+        m.addConstr(gp.quicksum(y[k, i] for k in K) <= 1, name=f"once_{i}")
+    for k in K:
+        m.addConstr(gp.quicksum(xs[k, d, j] for (kk, d, j) in xs if kk == k) == used[k], name=f"start_{k}")
+        m.addConstr(gp.quicksum(xe[k, i, d] for i in TAR for d in DEP) == used[k], name=f"end_{k}")
+        for i in TAR:
+            m.addConstr(y[k, i] <= used[k], name=f"yu_{k}_{i}")
+            out = gp.quicksum(x[k, i, j] for j in TAR if (k, i, j) in x) + \
+                  gp.quicksum(xe[k, i, d] for d in DEP)
+            inn = gp.quicksum(x[k, j, i] for j in TAR if (k, j, i) in x) + \
+                  gp.quicksum(xs[k, d, i] for d in start_depots(k) if (k, d, i) in xs)
+            m.addConstr(out == y[k, i], name=f"out_{k}_{i}")
+            m.addConstr(inn == y[k, i], name=f"in_{k}_{i}")
+
+    # ---- énergie, marge 15 %, règle des 10 % ----
+    for k in K:
+        for (kk, d, j), var in xs.items():
+            if kk != k:
+                continue
+            m.addConstr(E[k, j] >= e_arr[(d, j)] - big * (1 - var), name=f"Es_{k}_{d}_{j}")
+        for (kk, i, j), var in x.items():
+            if kk != k:
+                continue
+            m.addConstr(E[k, j] >= E[k, i] + e_arr[(i, j)] - big * (1 - var), name=f"Eprop_{k}_{i}_{j}")
+            # faisabilité avec marge : E_utilisée(i) + 1.15*(e_ij + r_j) <= cap
+            m.addConstr(E[k, i] + margin * (e_arr[(i, j)] + r_ret[j]) <= cap + big * (1 - var),
+                        name=f"margin_{k}_{i}_{j}")
+            # il doit rester > 10 % pour repartir de i
+            m.addConstr(E[k, i] <= (1 - min_battery_frac) * cap + big * (1 - var), name=f"min10_{k}_{i}_{j}")
+        for (kk, i, d), var in xe.items():
+            if kk != k:
+                continue
+            m.addConstr(Eend[k] >= E[k, i] + e_end[(i, d)] - big * (1 - var), name=f"Eend_{k}_{i}_{d}")
+        # batterie faible en fin de mission (actif seulement si le drone vole)
+        m.addConstr(Eend[k] <= (1 - min_battery_frac) * cap + big * b[k], name=f"low_{k}")
+
+    # ---- durée de vol (optionnelle) ----
+    if enforce_time:
+        T = {}
+        tmax = inst.max_flight_time
+        t_arr = lambda i, j: dist[i][j] / inst.cruise_speed * 60 + inst.processing_time
+        for k in K:
+            Tend = m.addVar(lb=0, ub=tmax, name=f"Tend_{k}")
+            for i in TAR:
+                T[k, i] = m.addVar(lb=0, ub=tmax, name=f"T_{k}_{i}")
+            for (kk, d, j), var in xs.items():
+                if kk == k:
+                    m.addConstr(T[k, j] >= t_arr(d, j) - 10 * tmax * (1 - var))
+            for (kk, i, j), var in x.items():
+                if kk == k:
+                    m.addConstr(T[k, j] >= T[k, i] + t_arr(i, j) - 10 * tmax * (1 - var))
+            for (kk, i, d), var in xe.items():
+                if kk == k:
+                    m.addConstr(Tend >= T[k, i] + dist[i][d] / inst.cruise_speed * 60 - 10 * tmax * (1 - var))
+
+    # ---- symétries : drones identiques partageant le même dépôt ----
+    if fixed_start_depot:
+        for k in K:
+            if k + nd < nk:
+                m.addConstr(used[k] >= used[k + nd], name=f"sym_{k}")
+                m.addConstr(gp.quicksum(y[k, i] for i in TAR) >= gp.quicksum(y[k + nd, i] for i in TAR),
+                            name=f"symload_{k}")
+
+    # ---- objectif ----
+    visit = {i: gp.quicksum(y[k, i] for k in K) for i in TAR}
+    D = gp.quicksum(dist[d][j] * v for (k, d, j), v in xs.items()) + \
+        gp.quicksum(dist[i][j] * v for (k, i, j), v in x.items()) + \
+        gp.quicksum(dist[i][d] * v for (k, i, d), v in xe.items())
+    exempt = bool(w.get('burned_exempt', True))
+    U = gp.quicksum(1 - visit[i] for i in TAR if not (exempt and burned[i-nd]))
+    B = gp.quicksum(b[k] for k in K)
+
+    def cov_term(vec):
+        tot = float(vec.sum())
+        if tot <= 0:
+            return 0
+        return 1 - gp.quicksum(float(vec[i - nd]) / tot * visit[i] for i in TAR)
+
+    nb = int(burned.sum())
+    S = gp.quicksum(visit[i] for i in TAR if burned[i - nd]) / nb if nb > 0 else 0
+
+    obj = (w['distance'] * D + w['unvisited'] * U + w['low_battery'] * B
+           + w['risk'] * cov_term(risks) + w.get('hydric', 0) * cov_term(ind['hydric'])
+           + w.get('co', 0) * cov_term(ind['co']) + w.get('post_fire', 0) * S)
+
+    if w.get('workload', 0) > 0:
+        nvis = gp.quicksum(y[k, i] for k in K for i in TAR)
+        zdev = {k: m.addVar(lb=0, name=f"dev_{k}") for k in K}
+        for k in K:
+            nk_ = gp.quicksum(y[k, i] for i in TAR)
+            m.addConstr(nk_ - nvis / nk <= zdev[k]); m.addConstr(nvis / nk - nk_ <= zdev[k])
+        obj += w['workload'] * gp.quicksum(zdev[k] for k in K)
+
+    m.setObjective(obj, GRB.MINIMIZE)
+    if build_only:
+        m.update()
+        return {'n_vars': m.NumVars, 'n_bin': m.NumBinVars, 'n_constrs': m.NumConstrs}
+    t0 = time.time()
+    m.optimize()
+    solve_time = time.time() - t0
+
+    if m.SolCount == 0:
+        return {'status': m.Status, 'solution': None, 'cost': None, 'time': solve_time}
+
+    # ---- extraction : routes ordonnées par drone ----
+    solution, routes = [], {}
+    for k in K:
+        if used[k].X < 0.5:
+            continue
+        cur = next(j for (kk, d, j), v in xs.items() if kk == k and v.X > 0.5)
+        route = [cur]
+        while True:
+            nxt = [j for (kk, i, j), v in x.items() if kk == k and i == cur and v.X > 0.5]
+            if not nxt:
+                break
+            cur = nxt[0]; route.append(cur)
+        routes[k] = route
+        solution += [(k, t) for t in route]
+
+    offset = w['risk'] + w.get('hydric', 0) + w.get('co', 0)
+    return {
+        'status': m.Status, 'solution': solution, 'routes': routes,
+        'cost': m.ObjVal, 'cost_paper': m.ObjVal - offset,
+        'best_bound': m.ObjBound, 'gap': m.MIPGap if m.SolCount else None,
+        'time': solve_time, 'n_vars': m.NumVars, 'n_constrs': m.NumConstrs,
+        'optimal': m.Status == GRB.OPTIMAL,
+    }
+
+
+def main(argv=None):
+    import sys
+    if argv is None and "ipykernel" in sys.modules:
+        print("Ce script est lancé depuis un notebook sans arguments.\n"
+              "Utilisez  !python NOM_DU_SCRIPT.py --options...  ou  import NOM; NOM.main([...])  "
+              "(ne collez pas le code du script dans une cellule).")
+        return
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--instance", default="smoke")
+    ap.add_argument("--base", default="./")
+    ap.add_argument("--time", type=float, default=300)
+    ap.add_argument("--gap", type=float, default=0.0)
+    ap.add_argument("--free-depot", action="store_true", help="dépôt de départ libre (plus général)")
+    ap.add_argument("--enforce-time", action="store_true")
+    ap.add_argument("--size-only", action="store_true", help="affiche la taille du modèle sans résoudre")
+    ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--compare", action="store_true", help="compare à ACO/PSO/BCO/H1-H3")
+    ap.add_argument("--budget", type=int, default=50000)
+    ap.add_argument("--runs", type=int, default=5)
+    a = ap.parse_args(argv)
+
+    inst = InstanceLoader(a.instance, base_path=a.base)
+    inst.summary()
+    w = default_weights()
+    if a.size_only:
+        print(solve_extended(inst, w, fixed_start_depot=not a.free_depot, build_only=True, verbose=False)); return
+    res = solve_extended(inst, w, time_limit=a.time, mip_gap=a.gap, threads=a.threads,
+                         fixed_start_depot=not a.free_depot, enforce_time=a.enforce_time)
+    if res['solution'] is None:
+        print("Aucune solution trouvée (statut", res['status'], ")"); return
+    print(f"\nGurobi : coût={res['cost']:.4f} (article={res['cost_paper']:.4f}) "
+          f"gap={res['gap']*100:.3f}% optimal={res['optimal']} t={res['time']:.1f}s")
+
+    # Validation croisée : le simulateur doit retrouver exactement le coût du MILP
+    from hybrids import evaluate, run_method
+    cost_sim, mt = evaluate(inst, w, res['solution'])
+    print(f"Simulateur sur la solution Gurobi : coût={cost_sim:.4f}  "
+          f"(écart {abs(cost_sim - res['cost']):.2e})  couverture={mt['coverage_ratio']*100:.1f}%")
+
+    if a.compare:
+        import random
+        print(f"\n{'méthode':8s} {'coût moyen':>12s} {'meilleur':>10s} {'écart vs MILP':>14s}")
+        for meth in ['aco', 'pso', 'bco', 'h1', 'h2', 'h3']:
+            cs = []
+            for r in range(a.runs):
+                random.seed(42 + r); np.random.seed(42 + r)
+                cs.append(run_method(meth, inst, w, budget=a.budget)['cost'])
+            gap = (np.mean(cs) - res['cost']) / res['cost'] * 100
+            print(f"{meth:8s} {np.mean(cs):12.3f} {min(cs):10.3f} {gap:13.2f}%")
+
+
+if __name__ == "__main__":
+    main()
