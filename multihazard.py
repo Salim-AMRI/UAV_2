@@ -1,8 +1,6 @@
 """
 multihazard.py : code partagé (indicateurs multi-aléas, fonction de coût étendue,
 budget d'évaluations strict, chargeur d'instances).
-
-Utilisé par Res_ACO.py, Res_PSO.py, Res_BCO.py (versions corrigées) et hybrids.py.
 """
 import os
 import json
@@ -11,7 +9,7 @@ import pandas as pd
 
 
 # ------------------------------------------------------------------
-# Poids par défaut (cohérents avec l'article : w_L = 0)
+# Poids
 # ------------------------------------------------------------------
 def default_weights():
     return {
@@ -23,11 +21,34 @@ def default_weights():
         'post_fire': 500.0,
         'low_battery': 100.0,
         'workload': 0.0,
-        # True : les cibles déjà brûlées sont EXCLUES du problème (jamais visitées, jamais comptées
-        # comme non visitées). Avec False, elles restent obligatoires (pénalité de non-visite 1000 >
-        # pénalité post-feu 500) : la pénalité post-feu ne peut alors jamais empêcher leur visite.
+        # True : les cibles brûlées sont EXCLUES du problème
         'burned_exempt': True,
+        # Pénalité de non-visite pondérée par la priorité : w_U * (1 + kappa * p_i)
+        # kappa = 0 -> pénalité uniforme (comportement historique)
+        'priority_kappa': 0.0,
+        'priority_mix': (0.4, 0.3, 0.3),   # poids (DMRIF, hydrique, CO) dans p_i
     }
+
+
+def weights_baseline():
+    """Sans indicateurs : distance + couverture + batterie seulement."""
+    w = default_weights()
+    w.update(risk=0.0, hydric=0.0, co=0.0, priority_kappa=0.0)
+    return w
+
+
+def weights_priority(kappa=2.0, mix=(0.4, 0.3, 0.3)):
+    """Indicateurs dans la pénalité de non-visite : w_U * (1 + kappa * p_i).
+    Les termes de récompense risk/hydric/co sont désactivés (redondants)."""
+    w = weights_baseline()
+    w.update(priority_kappa=float(kappa), priority_mix=tuple(mix))
+    return w
+
+
+def priority_scores(ind, risks, w):
+    a, b, c = w.get('priority_mix', (0.4, 0.3, 0.3))
+    p = (a * np.clip(np.asarray(risks, float) / 5.0, 0, 1) + b * ind['hydric'] + c * ind['co']) / (a + b + c)
+    return np.clip(p, 0.0, 1.0)
 
 
 # ------------------------------------------------------------------
@@ -55,7 +76,7 @@ class BudgetMixin:
             raise BudgetExhausted()
 
     def _excluded(self, target):
-        """Cible brûlée retirée du problème (burned_exempt=True) : jamais visitée, jamais comptée."""
+        """Cible brûlée retirée du problème (burned_exempt=True)."""
         if not self.weights.get('burned_exempt', True):
             return False
         return _ind(self)['post_fire'][target - self.num_depots] > 0.5
@@ -96,20 +117,11 @@ def _ind(algo):
 
 def _ratio(vec, mask):
     tot = vec.sum()
-    return float(vec[mask].sum() / tot) if tot > 0 else 1.0   # rien à couvrir -> pas de pénalité
+    return float(vec[mask].sum() / tot) if tot > 0 else 1.0
 
 
 def extended_metrics(self, drones, unvisited):
-    """
-    Coût étendu (équivalent à l'objectif de l'article à une constante près) :
-
-      cost = wD*D + wU*U + wB*B + wL*L
-           + wR*(1-R) + wH*(1-H) + wC*(1-C) + wS*S
-
-    Objectif de l'article : ... - wR*R - wH*H - wC*C + wS*S
-    => cost = objectif_article + (wR + wH + wC)   (décalage constant, même classement)
-    Le décalage garde cost > 0 (nécessaire pour 1/cost dans ACO et la fitness BCO).
-    """
+    """Coût étendu et métriques. Le coût est l'objectif de l'article décalé de 550."""
     ind = _ind(self)
     w = self.weights
     nd, nt = self.num_depots, self.num_targets
@@ -123,7 +135,13 @@ def extended_metrics(self, drones, unvisited):
 
     risks = np.asarray(self.risk_scores, dtype=float)
     burned = ind['post_fire'] > 0.5
-    all_mask = np.ones(nt, dtype=bool)
+    nbm = ~burned
+    vis_nb = vis & nbm
+
+    def _nb(vec):
+        """Couverture pondérée par vec, restreinte aux cibles éligibles (non brûlées)."""
+        den = float(vec[nbm].sum())
+        return float(vec[vis_nb].sum() / den) if den > 0 else 1.0
 
     R = _ratio(risks, vis)
     H = _ratio(ind['hydric'], vis)
@@ -135,6 +153,10 @@ def extended_metrics(self, drones, unvisited):
     unv_idx = [u - nd for u in unvisited]
     U_all = len(unv_idx)
     U = sum(1 for i in unv_idx if not burned[i]) if exempt else U_all
+
+    kappa = float(w.get('priority_kappa', 0.0))
+    pr = priority_scores(ind, risks, w)
+    U_pen = sum(1.0 + kappa * pr[i] for i in unv_idx if not (exempt and burned[i]))
 
     B = sum(1 for d in drones if d.get_battery_status()['battery_percentage'] < 10)
 
@@ -148,7 +170,7 @@ def extended_metrics(self, drones, unvisited):
 
     comp = {
         'distance_term': w['distance'] * D,
-        'unvisited_penalty': w['unvisited'] * U,
+        'unvisited_penalty': w['unvisited'] * U_pen,
         'low_battery_penalty': w['low_battery'] * B,
         'workload_penalty': w.get('workload', 0.0) * L,
         'risk_penalty': w['risk'] * (1.0 - R),
@@ -162,10 +184,13 @@ def extended_metrics(self, drones, unvisited):
     energy = float(sum(d.energy_consumption_wh for d in drones))
     batt = float(np.mean([d.get_battery_status()['battery_percentage'] for d in drones])) if drones else 0.0
 
+    prio_cov = _nb(pr)
+    cov_nb = float(vis_nb.sum() / max(1, nbm.sum()))
+
     metrics = {
         'total_distance': D,
         'coverage_ratio': n_vis / nt if nt else 0.0,
-        'coverage_nonburned': float((vis & ~burned).sum() / max(1, (~burned).sum())),
+        'coverage_nonburned': cov_nb,
         'risk_coverage_score': R,
         'hydric_coverage': H,
         'co_coverage': C,
@@ -175,6 +200,11 @@ def extended_metrics(self, drones, unvisited):
         'visited_targets': n_vis,
         'total_energy_consumed_wh': energy,
         'avg_battery_remaining': batt,
+        'priority_coverage': prio_cov,
+        'selection_gain': prio_cov - cov_nb,
+        'dmrif_cov_nb': _nb(risks),
+        'hydric_cov_nb': _nb(ind['hydric']),
+        'co_cov_nb': _nb(ind['co']),
         'cost_components': comp,
         'cost_paper': cost - offset,
         'cost': cost,
@@ -183,11 +213,12 @@ def extended_metrics(self, drones, unvisited):
 
 
 # ------------------------------------------------------------------
-# Chargeur d'instances (version corrigée du notebook)
+# Chargeur d'instances
 # ------------------------------------------------------------------
 class InstanceLoader:
     """Charge instance_{id}.csv/.json. Les indicateurs absents du CSV sont générés
-    aléatoirement (graine fixe) ET marqués 'synthetic' dans self.indicator_source."""
+    aléatoirement (graine fixe) et marqués 'synthetic' dans self.indicator_source.
+    La provenance déclarée dans le JSON fait foi."""
 
     def __init__(self, instance_id, base_path="./"):
         self.instance_id = instance_id
@@ -210,6 +241,7 @@ class InstanceLoader:
         self.depots = [(d["lat"], d["lon"]) for d in m["depots"]]
         self.targets = list(zip(self.data["Latitude"], self.data["Longitude"]))
         self.risks = list(self.data["DMRIF_Score"])
+        self.risk_scores = np.asarray(self.data["DMRIF_Score"], dtype=float)
         self.max_flight_time = m["max_flight_time"]
         self.cruise_speed = m["cruise_speed"]
         self.processing_time = m["processing_time"]
@@ -228,8 +260,6 @@ class InstanceLoader:
 
         if "SWI" in d.columns:
             swi = d["SWI"].values.astype(float)
-            # Bornes FIXES (meta swi_min/swi_max) : indispensable pour comparer des scénarios
-            # hydriques ; avec un min-max propre à chaque instance, la sévérité serait annulée.
             lo = m.get("swi_min", swi.min()); hi = m.get("swi_max", swi.max())
             self.hydric_stress = np.clip((hi - swi) / (hi - lo), 0, 1) if hi > lo else np.zeros(n)
             self.indicator_source['hydric'] = 'file'
@@ -239,7 +269,7 @@ class InstanceLoader:
 
         if "CO_conc" in d.columns:
             co = d["CO_conc"].values.astype(float)
-            ref = m.get("co_ref", co.max())          # référence fixe si fournie (meta co_ref)
+            ref = m.get("co_ref", co.max())
             self.co_concentration = np.clip(co / ref, 0, 1) if ref > 0 else np.zeros(n)
             self.indicator_source['co'] = 'file'
         else:
@@ -266,6 +296,15 @@ class InstanceLoader:
         else:
             self.slope = np.random.RandomState(seed0 + 400).uniform(0.0, 0.4, n)
             self.indicator_source['slope'] = 'synthetic'
+
+        # Provenance déclarée dans le JSON (écrit par le générateur) : elle fait foi
+        declared = m.get("indicators_source")
+        if declared:
+            mapping = {"SWI": "hydric", "CO_conc": "co", "PostFire": "post_fire",
+                       "Flammability": "veg", "Slope": "slope"}
+            for col, key in mapping.items():
+                if col in declared and self.indicator_source.get(key) == 'file':
+                    self.indicator_source[key] = declared[col]
 
     def summary(self):
         print(f"Instance {self.instance_id}: {self.num_depots} dépôts, "
